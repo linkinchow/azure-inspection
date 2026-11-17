@@ -757,6 +757,55 @@ def r9(run):
     run.inventory['R9'] = inv
 
 
+def _afd_requests(run, profile_id):
+    """Requests to a Front Door profile over the performance window (the performance pillar reads RequestCount); None
+    when they were not read."""
+    data = run.raw.other('performance').load('metrics/afd-req.json') or {}
+    entry = (data.get('results') or {}).get(str(profile_id).lower())
+    if not isinstance(entry, dict) or 'RequestCount' not in entry:
+        return None
+    return sum(x.get('total') or 0 for s in entry.get('RequestCount') or [] for x in s.get('data') or [])
+
+
+def _afd_certificates(run):
+    """Front Door custom domain certificates, verified from the AFD secret metadata. An expired certificate on a profile
+    without requests in the window affects nobody now: 中, with the domain to remove or renew."""
+    for prof in run.raw.load('afd/custom-domains.json') or []:
+        pname = prof['profileId'].split('/')[-1]
+        requests = None
+        for d in prof['customDomains']:
+            cm = d.get('certificateMeta') or {}
+            exp = cm.get('expirationDate')
+            if not exp:
+                continue
+            days = (datetime.fromisoformat(exp.replace('Z', '+00:00')) - run.now).days
+            name = f"{pname}/{d['hostName']}"
+            evidence = {'hostName': d['hostName'], 'certificateType': (d.get('tlsSettings') or {}).get('certificateType'), 'expirationDate': exp,
+                        'subject': cm.get('subject'), 'useLatestVersion': cm.get('useLatestVersion'), 'issuer': cm.get('certificateAuthority'),
+                        'domainValidationState': d.get('domainValidationState'), 'advisor': 'Renew the expired Azure Front Door customer certificate'}
+            env = run.env(run.subname(prof['profileId']), pname)
+            if days < 0:
+                if requests is None:
+                    requests = _afd_requests(run, prof['profileId'])
+                evidence['profileRequests'] = requests
+                if requests == 0:
+                    cert = run.add('R9', '中', prof['profileId'], 'Microsoft.Cdn/profiles/customDomains', name, env,
+                            f"Front Door {pname} 上的自定义域名 {d['hostName']} 使用的客户证书（{cm.get('subject')}）已于 {exp[:10]} 过期（已过期 {-days} 天）；"
+                            '过去 30 天这个 Front Door 没有请求，目前没有用户受影响。',
+                            evidence, '如该域名已不再使用这个 Front Door，删除这个自定义域名配置；仍要使用时先续期证书（导入 Key Vault 新版本或改用 Front Door 托管证书）。',
+                            None, key=name)
+                else:
+                    cert = run.add('R9', '高', prof['profileId'], 'Microsoft.Cdn/profiles/customDomains', name, env,
+                            f"Front Door {pname} 上的自定义域名 {d['hostName']} 使用的客户证书（{cm.get('subject')}）已于 {exp[:10]} 过期（已过期 {-days} 天），如果该域名仍解析到此 Front Door，访问者会看到证书错误。",
+                            evidence, '在 Key Vault 中导入续期后的证书新版本（该域名已设置为自动使用最新版本），或改用 Front Door 托管证书；如该域名已不再使用此 Front Door，删除这个自定义域名配置。',
+                            f"确认 {d['hostName']} 当前 DNS 是否指向这个 Front Door。", key=name)
+                cert['rule'] = 'afd-certificate'
+            elif days < 30:
+                cert = run.add('R9', '中', prof['profileId'], 'Microsoft.Cdn/profiles/customDomains', name, env,
+                        f"Front Door {pname} 自定义域名 {d['hostName']} 的证书将在 {days} 天后（{exp[:10]}）过期。", {'expirationDate': exp}, '提前续期证书。', key=name)
+                cert['rule'] = 'afd-certificate'
+
+
 def _advisor(run, inv):
     adv = run.raw.load('advisor-all.json') or {'recommendations': [], 'subscriptions': []}
     recs = adv['recommendations']
@@ -775,29 +824,7 @@ def _advisor(run, inv):
                            'retirementDate': ep.get('retirementDate'), 'retirementFeature': ep.get('retirementFeatureName'),
                            'impact': p.get('impact'), 'lastUpdated': p.get('lastUpdated')})
     inv['advisor']['retirementRelated'] = retire
-    # Front Door certificates, verified from the AFD secret metadata
-    for prof in run.raw.load('afd/custom-domains.json') or []:
-        pname = prof['profileId'].split('/')[-1]
-        for d in prof['customDomains']:
-            cm = d.get('certificateMeta') or {}
-            exp = cm.get('expirationDate')
-            if not exp:
-                continue
-            days = (datetime.fromisoformat(exp.replace('Z', '+00:00')) - run.now).days
-            name = f"{pname}/{d['hostName']}"
-            if days < 0:
-                cert = run.add('R9', '高', prof['profileId'], 'Microsoft.Cdn/profiles/customDomains', name, run.env(run.subname(prof['profileId']), pname),
-                        f"Front Door {pname} 上的自定义域名 {d['hostName']} 使用的客户证书（{cm.get('subject')}）已于 {exp[:10]} 过期（已过期 {-days} 天），如果该域名仍解析到此 Front Door，访问者会看到证书错误。",
-                        {'hostName': d['hostName'], 'certificateType': d['tlsSettings'].get('certificateType'), 'expirationDate': exp,
-                         'subject': cm.get('subject'), 'useLatestVersion': cm.get('useLatestVersion'), 'issuer': cm.get('certificateAuthority'),
-                         'domainValidationState': d.get('domainValidationState'), 'advisor': 'Renew the expired Azure Front Door customer certificate'},
-                        '在 Key Vault 中导入续期后的证书新版本（该域名已设置为自动使用最新版本），或改用 Front Door 托管证书；如该域名已不再使用此 Front Door，删除这个自定义域名配置。',
-                        f"确认 {d['hostName']} 当前 DNS 是否指向这个 Front Door。", key=name)
-                cert['rule'] = 'afd-certificate'
-            elif days < 30:
-                cert = run.add('R9', '中', prof['profileId'], 'Microsoft.Cdn/profiles/customDomains', name, run.env(run.subname(prof['profileId']), pname),
-                        f"Front Door {pname} 自定义域名 {d['hostName']} 的证书将在 {days} 天后（{exp[:10]}）过期。", {'expirationDate': exp}, '提前续期证书。', key=name)
-                cert['rule'] = 'afd-certificate'
+    _afd_certificates(run)
     groups = defaultdict(list)
     for x in retire:
         if not x['problem'].startswith(('Upgrade your AKS cluster', 'Unsupported Kubernetes', 'Renew the expired')):

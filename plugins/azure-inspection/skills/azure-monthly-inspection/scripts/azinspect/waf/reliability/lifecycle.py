@@ -328,7 +328,12 @@ def _app_gateway(run, out, member):
     unread = 0
     for gw in run.rows('appgw'):
         sub = run.subname(gw['id'])
-        for c in (gw.get('properties') or {}).get('sslCertificates') or []:
+        props = gw.get('properties') or {}
+        # certificates the HTTPS listeners (v1) and TLS listeners (v2) point to; unknown when the listeners were not read
+        known = 'httpListeners' in props or 'listeners' in props
+        used = {str(((x.get('properties') or {}).get('sslCertificate') or {}).get('id') or '').rsplit('/', 1)[-1].lower()
+                for x in (props.get('httpListeners') or []) + (props.get('listeners') or [])}
+        for c in props.get('sslCertificates') or []:
             p = c.get('properties') or {}
             got = cert_expiry(p['publicCertData']) if isinstance(p.get('publicCertData'), str) and p['publicCertData'] else None
             if got is None:
@@ -341,13 +346,19 @@ def _app_gateway(run, out, member):
                                     'version': exp.date().isoformat()})
             if days >= CERT_WARN_DAYS:
                 continue
-            sev = '高' if days < 0 else '中'
             when = f'已于 {exp.date()} 过期（已过期 {-days} 天）' if days < 0 else f'将于 {exp.date()} 过期（还有 {days} 天）'
-            cert = run.add('R9', sev, gw['id'], APPGW_TYPE, name, run.env(sub, gw['name'], gw.get('tags'), gw.get('resourceGroup')),
-                    f"应用网关 {gw['name']} 上的证书 {c.get('name')}（{subject}）{when}，到期后使用该证书的监听器会出现证书错误。",
-                    {'certificate': c.get('name'), 'subject': subject, 'notAfter': exp.isoformat(), 'keyVaultReference': bool(p.get('keyVaultSecretId'))},
-                    '续期证书并更新到应用网关（建议改为引用 Key Vault 中的证书并开启自动轮换）；确认没有监听器仍在使用旧证书。', None,
-                    key=f"appgw-cert|{gw['id']}|{c.get('name')}")
+            evidence = {'certificate': c.get('name'), 'subject': subject, 'notAfter': exp.isoformat(), 'keyVaultReference': bool(p.get('keyVaultSecretId')),
+                        'usedByListener': (str(c.get('name') or '').lower() in used) if known else None}
+            env = run.env(sub, gw['name'], gw.get('tags'), gw.get('resourceGroup'))
+            if known and evidence['usedByListener'] is False:   # left on the gateway: a clean-up, nobody gets a certificate error
+                cert = run.add('R9', '低', gw['id'], APPGW_TYPE, name, env,
+                        f"应用网关 {gw['name']} 上的证书 {c.get('name')}（{subject}）{when}，但没有监听器使用它，不影响访问。",
+                        evidence, '删除这个不再使用的证书，避免以后被误用或干扰到期检查。', None, key=f"appgw-cert|{gw['id']}|{c.get('name')}")
+            else:
+                cert = run.add('R9', '高' if days < 0 else '中', gw['id'], APPGW_TYPE, name, env,
+                        f"应用网关 {gw['name']} 上的证书 {c.get('name')}（{subject}）{when}，到期后使用该证书的监听器会出现证书错误。",
+                        evidence, '续期证书并更新到应用网关（建议改为引用 Key Vault 中的证书并开启自动轮换）；确认没有监听器仍在使用旧证书。', None,
+                        key=f"appgw-cert|{gw['id']}|{c.get('name')}")
             cert['rule'] = 'appgw-certificate'
     if unread:
         run.coverage['R9']['notes'].append(f'{unread} 个应用网关证书未取得到期日期（接口没有返回公钥证书数据，常见于引用 Key Vault 的证书）。')

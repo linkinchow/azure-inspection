@@ -136,6 +136,23 @@ def check_narratives(month_dir: Path) -> list[str]:
     return issues
 
 
+def cut_check_summaries(text: str) -> list[str]:
+    """Checks in a 03/04 check table whose 主要发现 was shortened (ends with '……' or lists only the first item): a notice,
+    not a failure; a narrative checkNotes line gives the whole sentence."""
+    out, in_table = [], False
+    for line in text.splitlines():
+        if line.startswith('|') and line.rstrip().endswith('主要发现|'):
+            in_table = True
+            continue
+        if in_table and not line.startswith('|'):
+            in_table = False
+        if in_table and not line.startswith('|---'):
+            cells = [c.strip() for c in line.strip().strip('|').split('|')]
+            if cells and ('……' in cells[-1] or '（详见问题清单）' in cells[-1]):   # a note such as 部分读取失败 may follow
+                out.append(cells[0])
+    return out
+
+
 def left_out(root: Path) -> list[str]:
     """Report files in reports/ of reports not chosen this month (findings/selection.json): left from an earlier build, not packaged."""
     import json

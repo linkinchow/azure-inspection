@@ -243,7 +243,35 @@ def apply_narrative(findings, narrative):
         if len(kept) < len(ids):
             warnings.append(f'topIssues“{issue.get("title", "")}”有部分问题本月不存在，这一条保留了原文，请核对文字是否还和问题清单一致')
         top.append({**issue, 'findingIds': kept} if ids else issue)
+    for title, lows in low_references(top, findings):
+        warnings.append(f'topIssues“{title}”引用的 {"、".join(lows)} 是低风险，重点问题一般只列高、中风险，请核对这一条和它的文字')
     return ({**narrative, 'topIssues': top} if 'topIssues' in narrative else narrative), warnings
+
+
+def low_references(items, findings):
+    """(title, low finding ids) for narrative items (topIssues, 00's immediate) citing problems that are 低 this month,
+    e.g. after a rule now grades them lower: the text written for a higher grade needs a look."""
+    by_id = {}
+    for f in findings:
+        for fid in [f['id'], *(f.get('previousIds') or [])]:
+            by_id.setdefault(fid, f)
+    out = []
+    for item in items or []:
+        ids = [fid for fid in item.get('findingIds') or [] if fid in by_id]
+        lows = [fid for fid in ids if by_id[fid].get('severity') == '低']
+        # all it cites is low, or its title is about a low one; a low finding cited next to higher ones is extra evidence
+        named = [fid for fid in lows if _resource_tokens(by_id[fid]) & _tokens(item.get('title', ''))]
+        if lows and (len(lows) == len(ids) or named):
+            out.append((item.get('title', ''), named or lows))
+    return out
+
+
+def _tokens(text):
+    return {t.lower() for t in re.findall(r'[A-Za-z0-9][A-Za-z0-9._-]{3,}', str(text or ''))}
+
+
+def _resource_tokens(f):
+    return _tokens(' '.join(str(f.get(k) or '') for k in ('resourceName',)).replace('/', ' '))
 
 
 def sort_key(f):
@@ -330,6 +358,14 @@ def _holds_point(before, bracket):
     return '、' in bracket or not re.search(r'[\u4e00-\u9fff]', re.split(r'[：，、:]', before)[-1])
 
 
+def _word(c):
+    return bool(c) and c.isascii() and (c.isalnum() or c in '._-')
+
+
+def _cjk(c):
+    return bool(c) and '\u4e00' <= c <= '\u9fff'
+
+
 def _drop_details(text):
     """Remove bracketed details, innermost first: those that more text follows, and one ending the clause unless it is the
     point. A short qualifier such as （推断） stays: without it a guess would read as fact."""
@@ -338,7 +374,10 @@ def _drop_details(text):
                   if len(m.group()) > 6 and (text[m.end():].strip() or not _holds_point(text[:m.start()], m.group()))), None)
         if not m:   # no space left between Chinese words where a bracket was
             return re.sub(r'(?<=[\u4e00-\u9fff]) +(?=[\u4e00-\u9fff])', '', re.sub(r' {2,}', ' ', text))
-        text = text[:m.start()] + text[m.end():]
+        left, right = text[m.start() - 1:m.start()], text[m.end():m.end() + 1]
+        # 'demoacct（…）端到端' must not become 'demoacct端到端': a name and Chinese text keep a space between them
+        gap = ' ' if (_word(left) and _cjk(right)) or (_cjk(left) and _word(right)) else ''
+        text = text[:m.start()] + gap + text[m.end():]
 
 
 def _shorten_names(text, names):
@@ -437,9 +476,95 @@ def member_names(f):
     return [m['name'] for m in f.get('members') or [] if m.get('name')] + ([one] if one else [])
 
 
+SUMMARY_LIMIT = 150   # characters of the check table's 主要发现; most findings are 80-120 and stay whole
+LISTED = '（详见问题清单）'
+
+
+def check_summary(text, names=()):
+    """The check table's 主要发现 from a finding: whole when it is not long (problem and impact both stay); else without
+    bracketed details and with long resource names shortened; still long, a list after a colon becomes its head, first
+    item and count, other text ends at the last full sentence that fits."""
+    text = re.sub(r'\s+', ' ', str(text or '')).strip()
+    text = re.sub(r'\s*[（(]APRL 建议 [0-9a-fA-F-]{6,}[)）]', '', text)   # a rule id says nothing in the summary; the Excel list keeps it
+    if len(text) <= SUMMARY_LIMIT:
+        return text
+    lean = _drop_examples(text)   # examples and lists in brackets go first; a figure such as （约 USD 164） stays
+    if len(lean) > SUMMARY_LIMIT:
+        named, mapping = _shorten_names(lean, names)
+        if mapping:
+            lean = named
+    if len(lean) <= SUMMARY_LIMIT:
+        return lean
+    bare = _drop_details(lean)
+    if len(bare) <= SUMMARY_LIMIT:
+        return bare
+    return _list_summary(lean) or _sentence_cut(lean)
+
+
+def _drop_examples(text):
+    """Remove brackets that give examples or lists (（如 …）, three or more items) and keep the rest, figures included."""
+    while True:
+        m = next((m for m in BRACKETED.finditer(text)
+                  if re.match(r'[（(](?:如|例如|包括|含)', m.group()) or len(re.findall(r'[、,，;；]', m.group())) >= 2), None)
+        if not m:
+            return re.sub(r' {2,}', ' ', text)
+        left, right = text[m.start() - 1:m.start()], text[m.end():m.end() + 1]
+        gap = ' ' if (_word(left) and _cjk(right)) or (_cjk(left) and _word(right)) else ''
+        text = text[:m.start()] + gap + text[m.end():]
+
+
+def _no_brackets(text):
+    """Text with every bracketed part removed, nested ones too, and nothing left after an opening bracket never closed."""
+    while True:
+        bare = BRACKETED.sub('', text)
+        if bare == text:
+            break
+        text = bare
+    return re.split(r'[（(]', text)[0].strip()
+
+
+def _list_summary(text):
+    """'head：a（…）, …；b …；c …' as 'head：a、b、c 等（详见问题清单）' when three or more items follow the colon."""
+    m = re.search(r'[：:]', text)
+    if not m or not 6 <= m.start() <= 80:
+        return None
+    items = [x.strip() for x in re.split(r'[；;]', text[m.end():].rstrip('。')) if x.strip()]
+    if len(items) < 3:   # two clauses are a sentence, not a list
+        return None
+    names = list(dict.fromkeys(n for n in (re.split(r'[，,]', _no_brackets(x))[0].strip() for x in items) if n))
+    first = '、'.join(names[:3])
+    if len(first) > 60:
+        first = names[0][:60]
+    head = text[:m.start()]
+    # a head that counts already ('2 个子网…') is not counted again: the items may be split differently
+    gap = ' ' if _word(first[-1:]) else ''   # 'demoacct3 等', '子网等'
+    return f'{head}：{first}{gap}等{LISTED}' if re.search(r'\d', head) else f'{head}：{first}{gap}等 {len(items)} 项{LISTED}'
+
+
+def _sentence_cut(text, limit=SUMMARY_LIMIT):
+    ends = [m.end() for m in re.finditer(r'[。；;]', text[:limit + 1]) if m.end() >= 40]
+    if ends:
+        return text[:ends[-1]].rstrip('。；; ') + '……'
+    return _cut(text, limit, '')
+
+
+def shortened_checks(findings, notes):
+    """Checks whose 主要发现 is the automatic summary and leaves part of the finding out (no checkNotes for them)."""
+    out = []
+    for code in dict.fromkeys(f['check'] for f in findings):
+        if (notes or {}).get(code):
+            continue
+        fs = [f for f in findings if f['check'] == code]
+        top = sorted(fs, key=sort_key)[0]
+        summary = check_summary(top['finding'], member_names(top))
+        if summary.endswith(('……', LISTED)):   # cut or listed; examples alone dropped keep the conclusion whole
+            out.append(code)
+    return out
+
+
 def default_check_note(fs):
     top = sorted(fs, key=sort_key)[0]
-    return first_clause(top['finding'], names=member_names(top))
+    return check_summary(top['finding'], names=member_names(top))
 
 
 PLAN_PERIODS = (('week', '本周内'), ('month', '一个月内'), ('quarter', '一个季度内'))
@@ -806,6 +931,9 @@ def build(ws, cfg, report, narrative=None, log=print):
     for w in warnings:
         log(f'{report} 说明文件：{w}')
     findings.sort(key=sort_key)
+    cut = [c for c in shortened_checks(findings, narrative.get('checkNotes')) if report_of(c) == report]
+    if cut:
+        log(f'{report} 检查项汇总：{"、".join(cut)} 的主要发现是自动摘要，原文较长已缩短；需要完整的一句话时在说明文件 checkNotes 里写')
     by_check = Counter((f['check'], f['severity']) for f in findings)
     pillars_present = set(datasets)
     covered = {k for d in datasets.values() for k in d['coverage']}

@@ -399,6 +399,11 @@ def cmd_quality_check(args) -> int:
         print(name)
         for issue in issues:
             print('  - ' + issue)
+    from .core.quality import cut_check_summaries
+    for md in sorted(target.rglob('*.md')) if target.is_dir() else [target]:
+        cut = cut_check_summaries(md.read_text(encoding='utf-8')) if md.name[:2] in ('03', '04') else []
+        if cut:
+            print(f'提示（不影响通过）：{md.name} 检查项汇总中 {"、".join(cut)} 的主要发现被缩短，需要完整说明时在说明文件 checkNotes 里写')
     print('质量检查' + ('通过' if not results else f'未通过：{sum(len(v) for v in results.values())} 处问题'))
     return 0 if not results else 1
 

@@ -384,6 +384,9 @@ def build(ws, cfg, period, narrative=None, log=print):
     if '02' in d['reports'] and vm_manifest.exists():
         m = read_json(vm_manifest)
         scope['vmWindow'] = cn_span(str(m['start'])[:10], str(m['end'])[:10])
+    from .waf.report import low_references
+    for title, lows in low_references(n.get('immediate'), d.get('waf') or []):
+        log(f'00 说明文件：immediate“{title}”引用的 {"、".join(lows)} 是低风险，需要立即处理的问题一般只列高、中风险，请核对这一条和它的文字')
     if not action_plan(n.get('actionPlan')):
         for a, b in similar_plan_items(default_plan(d)):
             log(f'提醒：00 的处理计划合并了 03、04 的计划，其中两条意思相近：“{a[:40]}”和“{b[:40]}”。'

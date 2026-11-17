@@ -33,7 +33,8 @@ def related_certificate(ws):
         return None
     from ...core.io import read_json
     for f in read_json(path).get('findings', []):
-        if '证书' in (f.get('finding') or '') and '过期' in (f.get('finding') or ''):
+        # an expired certificate in use (高): one no listener uses, or on a Front Door without requests, shows no missed alert
+        if f.get('severity') == '高' and '证书' in (f.get('finding') or '') and '过期' in (f.get('finding') or ''):
             return {'id': f['id'], 'resourceName': f.get('resourceName')}
     return None
 

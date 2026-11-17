@@ -637,6 +637,190 @@ class R5StoppedServerTests(unittest.TestCase):
         self.assertFalse([a for a in added if a[1] == '高'], added)
 
 
+class CheckSummaryTests(unittest.TestCase):
+    # the check table's 主要发现 kept the first clause cut near 70 characters: the problem and its impact were left out
+    def test_short_text_stays_whole(self):
+        from azinspect.waf.report import check_summary
+        text = '存储账户 demoacct 存有约 500 GiB 数据，冗余方式为 LRS；没有开启 Blob 软删除和容器软删除，误删或被覆盖后无法找回。'
+        self.assertEqual(check_summary(text), text)
+
+    def test_long_text_cut_at_a_sentence_end(self):
+        from azinspect.waf.report import check_summary
+        first = '集群 demo-aks 未启用 Entra ID 集成和 Azure RBAC，且本地账户未禁用，持有本地凭据的人不受统一身份管理，无法按人审计和及时吊销。'
+        text = first + '另有 3 个集群的 API Server 没有限制来源地址，任何能连上公网的人都可以尝试登录，凭据泄露时风险更大，涉及开发、测试和生产三个环境，建议统一收紧访问范围并定期轮换凭据。'
+        out = check_summary(text)
+        self.assertTrue(out.startswith(first.rstrip('。')), out)
+        self.assertTrue(out.endswith('……'), out)
+        self.assertLessEqual(len(out), 152)
+
+    def test_long_list_is_summarized(self):
+        from azinspect.waf.report import check_summary
+        items = '；'.join(f'子网 demo-vnet/subnet-{i} 未关联 NSG，子网内有虚拟机网卡 {i} 个，网卡上也没有 NSG，流量完全不受过滤' for i in range(1, 5))
+        out = check_summary('该订阅有 4 个子网未关联 NSG：' + items + '。')
+        self.assertTrue(out.startswith('该订阅有 4 个子网未关联 NSG：子网 demo-vnet/subnet-1 未关联 NSG'), out)
+        self.assertIn('等（详见问题清单）', out)   # the head counts already
+
+    def test_figures_in_brackets_stay_examples_go(self):
+        # "（约 USD 164）" was dropped with the examples and the cost left the summary
+        from azinspect.waf.report import check_summary
+        text = ('虚拟机 demo-vm-01, demo-vm-02, demo-vm-03（新加坡）10 月跨洲出站 2,421 GB（约 USD 164）；AI 账户位于美国东部 2, 法国中部, '
+                '日本东部, 瑞典中部（如 demo-ai-1、demo-ai-2、demo-ai-3），如这些虚拟机是调用 AI 账户的网关，每次调用多一段跨洲往返（估计 150–250 ms）。')
+        out = check_summary(text)
+        self.assertIn('约 USD 164', out)
+        self.assertNotIn('demo-ai-2', out)
+
+    def test_list_head_with_a_count_is_not_recounted(self):
+        # "该订阅有 2 个子网未关联 NSG：……等 4 项": the items split differently from what the head counts
+        from azinspect.waf.report import check_summary
+        items = '；'.join(f'子网 demo-vnet/subnet-{i} 未关联 NSG，子网内有虚拟机网卡 {i} 个；其中 {i} 个网卡上也没有 NSG，流量完全不受过滤' for i in range(1, 3))
+        out = check_summary('该订阅有 2 个子网未关联 NSG：' + items + '。')
+        self.assertNotIn('等 4 项', out)
+        self.assertIn('（详见问题清单）', out)
+
+    def test_list_with_nested_brackets_stays_balanced(self):
+        # "……未设置：demoacct1（allowBlobPublicAccess=true（当前无匿名容器）、允许共享密钥访问…等": an opening bracket left open
+        from azinspect.waf.report import check_summary
+        items = '；'.join(f'demoacct{i}（allowBlobPublicAccess=true（当前无匿名容器）、允许共享密钥访问、最低 TLS 版本 1.0、没有开启软删除）'
+                         for i in range(1, 21))
+        out = check_summary('该订阅 20 个存储账户有加固项未设置：' + items + '。')
+        self.assertEqual(out.count('（'), out.count('）'), out)
+        self.assertTrue(out.startswith('该订阅 20 个存储账户有加固项未设置：demoacct1、demoacct2、demoacct3 等'), out)
+        self.assertNotIn('…等', out)
+
+    def test_rule_ids_are_not_shown(self):
+        # "……。（APRL 建议 e7f0fd54）" in the check table: an internal rule id the customer cannot use
+        from azinspect.waf.report import check_summary
+        out = check_summary('容器镜像仓库 demoacr 没有开启区域冗余，所在区域故障时无法拉取镜像。（APRL 建议 e7f0fd54）')
+        self.assertEqual(out, '容器镜像仓库 demoacr 没有开启区域冗余，所在区域故障时无法拉取镜像。')
+
+    def test_dropping_details_keeps_the_space(self):
+        from azinspect.waf.report import _drop_details
+        out = _drop_details('存储账户 demoacct（标准层，热存储，所在区域东亚）端到端平均 157.7 ms。')
+        self.assertIn('demoacct 端到端', out)
+        out = _drop_details('Front Door demo-afd（标准层，2 个终结点）的 WAF 策略为检测模式。')
+        self.assertIn('demo-afd 的', out)
+
+    def test_cut_summaries_are_named(self):
+        from azinspect.waf.report import shortened_checks
+        long = '该订阅有 4 个子网未关联 NSG：' + '；'.join(f'子网 s{i} 未关联 NSG，网卡 {i} 个，流量完全不受过滤，建议按标准模块补上安全组' for i in range(9))
+        fs = [{'id': 'S-N1-1', 'group': '安全', 'check': 'S-N1', 'severity': '高', 'finding': long, 'members': []},
+              {'id': 'R6-1', 'group': '可靠性', 'check': 'R6', 'severity': '中', 'finding': '短的一句话。', 'members': []}]
+        self.assertEqual(shortened_checks(fs, {}), ['S-N1'])
+        self.assertEqual(shortened_checks(fs, {'S-N1': '说明文件写的'}), [])
+
+    def test_quality_check_lists_cut_summaries(self):
+        from azinspect.core.quality import cut_check_summaries
+        md = '|检查项|高|中|低|涉及资源数|主要发现|\n|---|---:|---:|---:|---|---|\n|S-N1 子网|1|0|0|4|该订阅有 4 个子网……|\n|R6 存储|0|1|0|1|完整的一句话。|\n'
+        self.assertEqual(cut_check_summaries(md), ['S-N1 子网'])
+        # a shortened summary followed by the failed-read note still counts (quality-check missed these, build named them)
+        md2 = '|检查项|高|中|低|涉及资源数|主要发现|\n|---|---:|---:|---:|---|---|\n|O1 监控|1|0|0|4|a：b、c、d 等（详见问题清单）；部分读取失败，结果可能不完整|\n'
+        self.assertEqual(cut_check_summaries(md2), ['O1 监控'])
+
+
+class LowReferenceTests(unittest.TestCase):
+    def test_narrative_items_citing_low_findings_are_named(self):
+        # 00's immediate list kept an expired certificate no listener used (now 低) without a word at build
+        from azinspect.waf.report import low_references
+        # only when all it cites is low, or its title names the low finding's resource: a low one cited as extra evidence
+        # next to medium or high problems needs no look (one customer got 8 reminders, 2 of them useful)
+        findings = [{'id': 'R9-a', 'severity': '低', 'resourceName': 'demo-gw/old-cert'}, {'id': 'R9-b', 'severity': '中', 'previousIds': ['R9-old']},
+                    {'id': 'P5-c', 'severity': '低', 'resourceName': 'demo-cache'}, {'id': 'P5-d', 'severity': '中', 'resourceName': 'demo-db'}]
+        items = [{'title': '证书 old-cert 过期', 'findingIds': ['R9-a', 'R9-b']}, {'title': '另一条', 'findingIds': ['R9-old']},
+                 {'title': '无编号'}, {'title': '缓存和数据库容量', 'findingIds': ['P5-c', 'P5-d']}, {'title': '只有低风险', 'findingIds': ['P5-c']}]
+        self.assertEqual(low_references(items, findings), [('证书 old-cert 过期', ['R9-a']), ('只有低风险', ['P5-c'])])
+
+    def test_dropped_examples_alone_do_not_count_as_shortened(self):
+        # build named O7 (examples dropped, conclusion whole) while quality-check did not: one rule for both
+        from azinspect.waf.report import shortened_checks
+        text = ('只有 6 个资源有负责人标签、0 个资源有成本中心标签；在 1,302 个资源中 72.0% 完全没有标签，13 个生产订阅的环境标签覆盖率低于 50%'
+                '（如 demo-sub-a 0.0%, demo-sub-b 0.0%, demo-sub-c 0.0%, demo-sub-d 0.0%, demo-sub-e 0.0%），告警和费用异常时难以快速找到负责人。')
+        fs = [{'id': 'O7-1', 'group': '卓越运营', 'check': 'O7', 'severity': '中', 'finding': text, 'members': []}]
+        self.assertEqual(shortened_checks(fs, {}), [])
+
+
+class ExpiredCertificateUseTests(unittest.TestCase):
+    # an expired certificate no listener used was reported 高 and led the summary report's urgent list
+    def gateway(self, listeners=True):
+        gw = {'id': '/subscriptions/s/resourceGroups/rg/providers/Microsoft.Network/applicationGateways/demo-gw', 'name': 'demo-gw',
+              'resourceGroup': 'rg', 'tags': {},
+              'properties': {'sslCertificates': [
+                  {'id': 'GW/sslCertificates/old-cert', 'name': 'old-cert', 'properties': {'publicCertData': 'x'}},
+                  {'id': 'GW/sslCertificates/new-cert', 'name': 'new-cert', 'properties': {'publicCertData': 'x'}}]}}
+        if listeners:
+            gw['properties']['httpListeners'] = [{'name': 'https-1', 'properties': {'sslCertificate': {'id': 'gw/sslcertificates/new-cert'}}},
+                                                 {'name': 'http-1', 'properties': {}}]
+            gw['properties']['listeners'] = []
+        return gw
+
+    def run_gateway(self, gw):
+        from datetime import datetime, timezone
+        from types import SimpleNamespace
+        from unittest import mock
+        from azinspect.waf.reliability import lifecycle
+        added = []
+
+        def add(*a, **k):
+            added.append(a)
+            return {}
+        run = SimpleNamespace(rows=lambda kind: [gw], subname=lambda x: 'sub1', add=add, now=datetime(2026, 11, 1, tzinfo=timezone.utc),
+                              env=lambda *a, **k: {'value': 'prod', 'label': '生产', 'basis': ''}, coverage={'R9': {'notes': []}})
+        with mock.patch.object(lifecycle, 'cert_expiry', lambda data: (datetime(2026, 10, 2, tzinfo=timezone.utc), 'CN=*.demo.example')):
+            lifecycle._app_gateway(run, {'versions': []}, None)
+        return {a[4]: a for a in added}
+
+    def test_unused_expired_certificate_is_low(self):
+        got = self.run_gateway(self.gateway())
+        self.assertEqual(got['demo-gw/old-cert'][1], '低')
+        self.assertIn('没有监听器使用', got['demo-gw/old-cert'][6])
+        self.assertEqual(got['demo-gw/new-cert'][1], '高')
+
+    def test_listeners_not_read_keeps_the_old_rule(self):
+        got = self.run_gateway(self.gateway(listeners=False))
+        self.assertEqual(got['demo-gw/old-cert'][1], '高')
+
+    def front_door(self, requests):
+        from datetime import datetime, timezone
+        from types import SimpleNamespace
+        import importlib
+        ra = importlib.import_module('azinspect.waf.reliability.analyze')
+        pid = '/subscriptions/s/resourceGroups/rg/providers/Microsoft.Cdn/profiles/demo-afd'
+        files = {'afd/custom-domains.json': [{'profileId': pid, 'customDomains': [
+            {'hostName': 'www.demo.example', 'tlsSettings': {'certificateType': 'CustomerCertificate'},
+             'certificateMeta': {'expirationDate': '2026-08-27T00:00:00Z', 'subject': 'CN=www.demo.example'}}]}]}
+        perf = {} if requests is None else {'metrics/afd-req.json': {'results': {pid.lower(): {'RequestCount': [
+            {'dims': {'HttpStatusGroup': '2XX'}, 'data': [{'timeStamp': '2026-10-10T00:00:00Z', 'total': requests}]}]}}}}
+        added = []
+        raw = SimpleNamespace(load=lambda rel, default=None: files.get(rel, default),
+                              other=lambda pillar: SimpleNamespace(load=lambda rel, default=None: perf.get(rel, default)))
+        run = SimpleNamespace(raw=raw, now=datetime(2026, 11, 1, tzinfo=timezone.utc), subname=lambda x: 'sub1',
+                              env=lambda *a, **k: {'value': 'prod', 'label': '生产', 'basis': ''},
+                              add=lambda *a, **k: added.append(a) or {})
+        ra._afd_certificates(run)
+        return added[0]
+
+    def test_front_door_without_requests_is_medium(self):
+        a = self.front_door(0)
+        self.assertEqual(a[1], '中')
+        self.assertIn('目前没有用户受影响', a[6])
+
+    def test_front_door_with_requests_or_unknown_stays_high(self):
+        self.assertEqual(self.front_door(120)[1], '高')
+        self.assertEqual(self.front_door(None)[1], '高')
+
+    def test_alert_check_cites_only_certificates_in_use(self):
+        import tempfile
+        from azinspect.core import io
+        from azinspect.core.io import write_json
+        from azinspect.waf.operations.analyze import related_certificate
+        with tempfile.TemporaryDirectory() as d:
+            ws = io.Workspace(d, '2026-10')
+            ws.create()
+            write_json(ws.month_dir('findings') / 'waf' / 'reliability.json', {'findings': [
+                {'id': 'R9-low', 'check': 'R9', 'severity': '低', 'finding': '证书 a 已于 2026-10-02 过期，但没有监听器使用它', 'resourceName': 'a'},
+                {'id': 'R9-high', 'check': 'R9', 'severity': '高', 'finding': '证书 b 已于 2026-10-02 过期', 'resourceName': 'b'}]})
+            self.assertEqual(related_certificate(ws)['id'], 'R9-high')
+
+
 class MergedRowIdTests(unittest.TestCase):
     def test_subnet_full_row_does_not_depend_on_failure_counts(self):
         # the same three node pools got another id each month as their failure counts changed order
