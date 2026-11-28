@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import re
+from datetime import datetime, timezone
 
 from ..checks import node_os_text
 from .collect import safe_name
@@ -85,6 +86,15 @@ def _cluster(ctx, r, detail, cl, maintenance):
     kv, plans, latest = _support(ctx, sid, r['location'], version)
     support_plan = p.get('supportPlan')
     std_support = (None if not kv else False) if plans is None else (support_plan in plans)
+    from .. import aks_support   # AKS's own notification decides when it says (as 03's R9)
+    eol_rows = (ctx.raw.other('reliability').load('arg/aks_eol_events.json') or {}).get('rows') or []
+    end = aks_support.support_end(r['id'], version, aks_support.eol_by_cluster(eol_rows))
+    today = ctx.today if isinstance(ctx.today, datetime) else datetime.combine(ctx.today, datetime.min.time())
+    if end and today.tzinfo is None:
+        today = today.replace(tzinfo=timezone.utc)
+    ended_on = end['date'].date().isoformat() if end and end['date'] < today else None
+    if ended_on:
+        std_support = False
     pool_info, oldest = _pools(ctx, p.get('agentPoolProfiles') or [])
     ident = cl.get('identity') or {}
     inv = {'name': r['name'], 'subscription': ctx.name_of(sid), 'resourceGroup': r['resourceGroup'], 'location': r['location'],
@@ -145,7 +155,10 @@ def _cluster(ctx, r, detail, cl, maintenance):
     if std_support is False or (latest and version and version != latest):
         out_of_support = std_support is False
         sev = ('低' if is_test(e) else '中') if out_of_support else '低'
-        if out_of_support:
+        if out_of_support and ended_on:
+            text = f'AKS 集群 {r["name"]} 运行 Kubernetes {version}，{".".join(str(version).split(".")[:2])} 已于 {ended_on} 结束社区支持（AKS 通知），不再获得安全补丁。'
+            rec = '尽快将集群升级到受标准支持的小版本（逐个小版本升级，先测试集群），并将控制面自动升级通道设为 patch。'
+        elif out_of_support:
             text = f'AKS 集群 {r["name"]} 运行 Kubernetes {version}，该小版本在本区域只剩 LTS 支持计划，而集群支持计划为 {support_plan}，已不在 AKS 标准支持范围内，不再获得安全补丁。'
             rec = '尽快将集群升级到受标准支持的小版本（逐个小版本升级，先测试集群），并将控制面自动升级通道设为 patch。'
         else:
@@ -153,6 +166,7 @@ def _cluster(ctx, r, detail, cl, maintenance):
             rec = '将控制面自动升级通道设为 patch 并配置维护窗口，使补丁版本自动跟进。'
         ctx.add('S-I3', sev, finding=text, recommendation=rec + NO_CHANGE, key='kubernetes-version',
                 evidence={'kubernetesVersion': version, 'supportPlan': support_plan, 'minorAvailablePlans': plans, 'latestPatchInMinor': latest,
+                          'supportEnded': ended_on,
                           'upgradeChannel': aup.get('upgradeChannel')}, **common)
     gaps = []
     if not sp.get('defender'):

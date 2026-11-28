@@ -111,6 +111,18 @@ def previous_month(ws):
     return months[-1] if months else None
 
 
+def new_finding_ids(ws):
+    """Ids of this month's problems absent from last month's list (state/months), or None in the first month. Not the
+    tracking status, which follows the resource: a new problem on a resource with an older one reads as 仍未处理."""
+    prev = previous_month(ws)
+    if not prev:
+        return None
+    from .core.io import read_json
+    old = read_json(ws.state_dir / 'months' / f'{prev}.json').get('findings') or {}
+    now = read_json(ws.state_dir / 'months' / f'{ws.month}.json').get('findings') or {} if (ws.state_dir / 'months' / f'{ws.month}.json').exists() else {}
+    return set(now) - set(old)
+
+
 def update(ws, log=print):
     findings, ran, failed, partial, rules, filled, unseen = current(ws)
     subs = inspected(ws)

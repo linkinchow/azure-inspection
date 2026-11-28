@@ -9,6 +9,7 @@ from datetime import datetime, timezone
 
 from ..checks import all_of, count_text, node_os_text, type_label
 from . import lifecycle
+from .. import aks_support
 from ..common import ADVISOR_NO_TEXT, Findings, Raw, advisor_problem, coverage_entry, enabled, env, load_scope, mixed_env, not_applicable, plain_error
 
 CHECKS = [f'R{i}' for i in range(1, 13)]
@@ -704,6 +705,14 @@ def r9(run):
     run.coverage['R9'].setdefault('rules', []).extend(['aks-version', 'aks-node-image', 'afd-certificate', 'advisor-retirement'])
     versions = run.raw.load('aks/k8s-versions.json') or {}
     inv = {'clusters': [], 'advisor': {}}
+    eol_read = run.raw.load('arg/aks_eol_events.json')
+    eol_rows = (eol_read or {}).get('rows') or []
+    eol = aks_support.eol_by_cluster(eol_rows)
+    ended = aks_support.ended_minors(eol_rows, run.now)
+    run.coverage['R9']['notes'].append(
+        'AKS 版本支持结束日期取自 AKS 发给各集群的通知（Resource Graph 的 containerserviceeventresources）；没有通知的集群按区域可用版本列表判断，列表可能滞后。'
+        if eol_read and eol_read.get('rows') is not None else
+        '没有读到 AKS 发给集群的支持结束通知（containerserviceeventresources），版本是否受支持按区域可用版本列表判断，列表可能滞后，已结束支持的版本可能仍显示为受支持。')
     for e in run.clusters:
         cl = e['cluster']
         ce = run.cluster_env(cl)
@@ -726,15 +735,41 @@ def r9(run):
             d = img_date(cur)
             pools.append({'pool': pool['name'], 'nodeImageVersion': cur, 'latestNodeImageVersion': latest,
                           'imageAgeDays': (run.now - d).days if d else None, 'osSKU': p.get('osSKU'), 'orchestratorVersion': p.get('currentOrchestratorVersion')})
+        end = aks_support.support_end(cl['id'], ver, eol)
+        days = (end['date'] - run.now).days if end else None
+        mnr = aks_support.minor(ver)
+        targets = aks_support.supported_targets(official, mnr, ended)
         row = {'cluster': cl['name'], 'location': cl['location'], 'version': ver, 'tier': tier, 'supportPlansForMinor': plans,
                'officialMinorsInRegion': official, 'upgradeChannel': aup.get('upgradeChannel'), 'nodeOSUpgradeChannel': aup.get('nodeOSUpgradeChannel'),
+               'supportEnd': end['date'].date().isoformat() if end else None, 'supportEndSource': 'AKS 通知' if end else '区域可用版本列表',
                'pools': pools, 'env': ce['value'], 'envBasis': ce['basis']}
         inv['clusters'].append(row)
-        if vinfo is None or 'KubernetesOfficial' not in plans:
-            lts_note = f'该小版本只剩 LTS 长期支持，而 LTS 需要 Premium 层，集群当前为 {tier} 层' if 'AKSLongTermSupport' in plans else '该小版本已不在区域可用版本列表中'
-            item = run.add('R9', '低' if nonprod(ce) else '中', cl['id'], CLUSTER, cl['name'], ce,
-                    f"集群 {cl['name']} 运行 Kubernetes {ver}，已超出社区支持范围（{lts_note}；当前区域正式支持 {', '.join(official)}），出现问题时 Azure 支持有限，且下次升级需要连续跨多个小版本。",
-                    row, f"按小版本逐级升级到 {official[0] if official else '受支持版本'} 或更高（先在测试集群验证；升级前用 AKS 门户“诊断和解决问题”中的弃用 API 检测，或集群内的工具检查是否仍在使用将被移除的 API）；升级前先确认节点子网有足够 IP 容纳升级缓冲节点（见 R1）。",
+        past = days < 0 if end else (vinfo is None or 'KubernetesOfficial' not in plans)
+        soon = bool(end) and 0 <= days <= aks_support.SOON_DAYS
+        upgrade = (f"按小版本逐级升级到 {targets[0] if targets else '受支持版本'} 或更高（先在测试集群验证；升级前用 AKS 门户“诊断和解决问题”中的弃用 API 检测，"
+                   "或集群内的工具检查是否仍在使用将被移除的 API）；升级前先确认节点子网有足够 IP 容纳升级缓冲节点（见 R1）。"
+                   + ('同时把控制面自动升级通道设为 patch 或 stable，避免再次过期。' if (aup.get('upgradeChannel') or 'none') == 'none' else ''))
+        auto = '，且没有开启自动升级' if (aup.get('upgradeChannel') or 'none') == 'none' else ''
+        # minors to the first supported one: the gap, not "many" (1.34 to 1.35 is one)
+        gap = (aks_support._minor_key(targets[0])[1] - aks_support._minor_key(mnr)[1]) if targets else None
+        steps = (f'，升级到受支持版本需要跨 {gap} 个小版本' if gap and gap > 1 else '') if targets else '，且下次升级可能需要连续跨多个小版本'
+        if past or soon:
+            lts = (f'；该小版本只剩 LTS 长期支持，而 LTS 需要 Premium 层，集群当前为 {tier} 层' if 'AKSLongTermSupport' in plans and tier != 'Premium'
+                   else '' if vinfo is not None else '；该小版本已不在区域可用版本列表中')
+            if end:   # the date AKS gave says it; the version list's support plans may lag behind it
+                lts = ''
+            if end and past:
+                text = (f"集群 {cl['name']} 运行 Kubernetes {ver}，{mnr} 已于 {end['date'].date()} 结束社区支持（AKS 通知）{auto}，"
+                        f'出现问题时 Azure 支持有限{steps}。')
+            elif end:
+                text = (f"集群 {cl['name']} 运行 Kubernetes {ver}，{mnr} 将于 {end['date'].date()} 结束社区支持（还有 {days} 天，AKS 通知）{auto}，"
+                        '到期后出现问题时 Azure 支持有限。')
+            else:
+                text = (f"集群 {cl['name']} 运行 Kubernetes {ver}，已超出社区支持范围{lts.replace('；', '（', 1) + '）' if lts else ''}{auto}，"
+                        f'出现问题时 Azure 支持有限{steps}。')
+            if targets:
+                text = text.rstrip('。') + f"；当前区域可升级到的受支持版本：{'、'.join(targets)}。"
+            item = run.add('R9', '低' if nonprod(ce) else '中', cl['id'], CLUSTER, cl['name'], ce, text, row, upgrade,
                     '确认该集群是否为生产集群。' if ce['value'] == 'unknown' else None, key=f"{cl['id']}|k8s-version")
             item['acceptance'] = '集群版本在标准支持期内，并开启自动升级'
             item['rule'] = 'aks-version'
@@ -749,12 +784,53 @@ def r9(run):
             item['acceptance'] = '节点镜像 30 天内更新过，节点操作系统升级通道设为 NodeImage 或 SecurityPatch'
             item['rule'] = 'aks-node-image'
     _advisor(run, inv)
-    lifecycle.check(run, inv, member)
+    configured = _retiring_features(run)
+    # a retiring feature that blocks upgrades: the version finding's recommendation starts with it
+    for _pattern, items in configured:
+        for rid, feature in items.items():
+            version = next((f for f in run.findings.items if f.get('check') == 'R9' and f.get('rule') == 'aks-version'
+                            and str(f.get('resourceId') or '').lower() == rid), None)
+            if version is not None and 'NGINX' in feature['finding']:
+                version['recommendation'] = '先迁移或关闭托管 NGINX Ingress（退役后会阻止集群升级，见同一检查项的托管 NGINX 问题），再' + version['recommendation']
+    lifecycle.check(run, inv, member, configured=configured)
     basic_pip = [r['name'] for r in run.rows('pips') if (r.get('sku') or {}).get('name') == 'Basic']
     basic_lb = [r['name'] for r in run.rows('lbs') if (r.get('sku') or {}).get('name') == 'Basic']
     inv['basicSku'] = {'basicPublicIPs': basic_pip, 'basicLoadBalancers': basic_lb,
                        'note': '未发现 Basic SKU 公网 IP 或负载均衡（Basic 已于 2025-09-30 退役）' if not basic_pip and not basic_lb else None}
     run.inventory['R9'] = inv
+
+
+def _retiring_features(run):
+    """R9 from cluster configuration: features with a known retirement date still in use (a notice may be missing).
+    Returns [(notice pattern, {cluster id lower: finding})] so a matching notice joins these findings."""
+    props = {str(r.get('id')).lower(): r.get('properties') or {} for r in run.rows('aks')}
+    for e in run.clusters:
+        props.setdefault(e['cluster']['id'].lower(), e['cluster'].get('properties') or {})
+    names = {e['cluster']['id'].lower(): e['cluster'] for e in run.clusters}
+    names.update({str(r.get('id')).lower(): r for r in run.rows('aks')})
+    joined = []
+    for spec in aks_support.CONFIG_RETIREMENTS:
+        date = datetime.fromisoformat(spec['date']).replace(tzinfo=timezone.utc)
+        days = (date - run.now).days
+        found = {}
+        for rid, p in sorted(props.items()):
+            if not spec['uses'](p):
+                continue
+            cl = names.get(rid) or {}
+            ce = run.cluster_env(cl) if cl.get('properties') else run.env(run.subname(rid), cl.get('name'))
+            read_on = run.now.date().isoformat()   # the report is read later than the configuration: say which day counts
+            when = (f"已于 {spec['date']} 退役" if days < 0 else f"将于 {spec['date']} 退役（按 {read_on} 读取的配置计还有 {days} 天）")
+            item = run.add('R9', aks_support.config_severity(date, run.now), cl.get('id') or rid, CLUSTER, cl.get('name') or rid.rsplit('/', 1)[-1], ce,
+                    f"集群 {cl.get('name')} {spec['state'](p)}。{spec['short']} {when}；{spec['effect']}（微软退役公告，见 {spec['link']}）。",
+                    {'feature': spec['key'], 'retirementDate': spec['date'], 'source': spec['source'], 'link': spec['link'],
+                     'configuration': ((p.get('ingressProfile') or {}).get('webAppRouting') or {}).get('nginx')},
+                    spec['recommendation'], spec.get('confirm'), key=f"{rid}|{spec['key']}")
+            item['rule'] = 'retirement-config'
+            item['acceptance'] = f"集群不再使用{spec['label']}"
+            found[rid] = item
+        if found:
+            joined.append((spec['notice'], found))
+    return joined
 
 
 def _afd_requests(run, profile_id):

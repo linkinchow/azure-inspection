@@ -395,10 +395,16 @@ def x12(ws, chosen=REPORTS):
     versions = _load(ws.raw('waf/reliability/aks/k8s-versions.json'))
     if versions is None:
         return _result('X12', title, [], '缺少 03 可靠性采集的 AKS 版本表（raw/waf/reliability/aks/k8s-versions.json）')
+    from .waf import aks_support
+    from datetime import datetime, timezone
+    on = str((_load(ws.raw('waf/reliability/manifest.json')) or {}).get('collectedAt') or '')[:19]
+    ended = aks_support.ended_minors((_load(ws.raw('waf/reliability/arg/aks_eol_events.json')) or {}).get('rows') or [],
+                                     datetime.fromisoformat(on).replace(tzinfo=timezone.utc) if on else None)
     lowest = []
     for v in versions.values():
         official = [x['version'] for x in ((v or {}).get('data') or {}).get('values') or []
-                    if 'KubernetesOfficial' in ((x.get('capabilities') or {}).get('supportPlan') or []) and not x.get('isPreview')]
+                    if 'KubernetesOfficial' in ((x.get('capabilities') or {}).get('supportPlan') or []) and not x.get('isPreview')
+                    and x['version'] not in ended]   # past its end by AKS's notifications, though still listed
         if official:
             lowest.append(min(official, key=_minor_key))
     if not lowest:

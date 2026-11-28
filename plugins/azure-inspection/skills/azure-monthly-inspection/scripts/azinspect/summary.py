@@ -384,7 +384,14 @@ def build(ws, cfg, period, narrative=None, log=print):
     if '02' in d['reports'] and vm_manifest.exists():
         m = read_json(vm_manifest)
         scope['vmWindow'] = cn_span(str(m['start'])[:10], str(m['end'])[:10])
-    from .waf.report import low_references
+    from .waf.report import low_references, new_ids, uncited_highs
+    from .tracking import load as _load_tracking
+    from .tracking import new_finding_ids
+    new = new_finding_ids(ws)
+    highs = uncited_highs(d.get('waf') or [], n.get('immediate'), new)
+    if highs:
+        log(f'00 说明文件：{"本月新增的 " if new is not None else "（没有上月记录可比）"}{len(highs)} 个高风险问题没有被 immediate 引用（{"、".join(highs[:5])}{" 等" if len(highs) > 5 else ""}），'
+            '请核对需要立即处理的问题是否漏了')
     for title, lows in low_references(n.get('immediate'), d.get('waf') or []):
         log(f'00 说明文件：immediate“{title}”引用的 {"、".join(lows)} 是低风险，需要立即处理的问题一般只列高、中风险，请核对这一条和它的文字')
     if not action_plan(n.get('actionPlan')):

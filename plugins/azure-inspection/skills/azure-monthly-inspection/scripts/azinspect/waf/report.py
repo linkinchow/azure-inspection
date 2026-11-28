@@ -248,6 +248,32 @@ def apply_narrative(findings, narrative):
     return ({**narrative, 'topIssues': top} if 'topIssues' in narrative else narrative), warnings
 
 
+def uncited_highs(findings, items, new=None):
+    """High findings no narrative item (topIssues, 00's immediate) cites, when items were written; only those new this
+    month when `new` (ids) is given: a new high problem would show only in the Excel list, while older ones were left out
+    of the key problems on purpose."""
+    if not items:
+        return []
+    if new is not None:
+        findings = [f for f in findings if f['id'] in new]
+    cited = {fid for item in items for fid in item.get('findingIds') or []}
+    return [f['id'] for f in findings if f.get('severity') == '高' and f['id'] not in cited
+            and not (set(f.get('previousIds') or []) | ({f['previousId']} if f.get('previousId') else set())) & cited]
+
+
+def new_ids(tracked_rows):
+    """Ids of problems new this month by the tracking; None when there is no earlier month to compare with."""
+    if not tracked_rows:
+        return None
+    return {r['id'] for r in tracked_rows if r.get('status') in ('新增问题', '新增检查项发现')}
+
+
+def stale_check_notes(notes, tracked_rows, report):
+    """Checks of this report with a narrative checkNote and problems new this month: the note may be last month's."""
+    new = {r.get('check') for r in tracked_rows or [] if r.get('status') == '新增问题'}
+    return [c for c in (notes or {}) if c in new and report_of(c) == report]
+
+
 def low_references(items, findings):
     """(title, low finding ids) for narrative items (topIssues, 00's immediate) citing problems that are 低 this month,
     e.g. after a rule now grades them lower: the text written for a higher grade needs a look."""
@@ -931,6 +957,17 @@ def build(ws, cfg, report, narrative=None, log=print):
     for w in warnings:
         log(f'{report} 说明文件：{w}')
     findings.sort(key=sort_key)
+    from ..tracking import load as _load_tracking
+    tracked_rows = (_load_tracking(ws) or {}).get('rows')
+    from ..tracking import new_finding_ids
+    new = new_finding_ids(ws)
+    highs = [fid for fid in uncited_highs(findings, narrative.get('topIssues'), new) if report_of(fid) == report]   # ids start with the check
+    if highs:
+        log(f'{report} 说明文件：{"本月新增的 " if new is not None else "（没有上月记录可比）"}{len(highs)} 个高风险问题没有被 topIssues 引用（{"、".join(highs[:5])}{" 等" if len(highs) > 5 else ""}），'
+            '只看报告正文的客户会看不到；请核对是否要写进重点问题')
+    stale = stale_check_notes(narrative.get('checkNotes'), tracked_rows, report)
+    if stale:
+        log(f'{report} 说明文件：checkNotes 里 {"、".join(stale)} 本月有新增问题，说明可能还是之前写的，请按本月结果核对')
     cut = [c for c in shortened_checks(findings, narrative.get('checkNotes')) if report_of(c) == report]
     if cut:
         log(f'{report} 检查项汇总：{"、".join(cut)} 的主要发现是自动摘要，原文较长已缩短；需要完整的一句话时在说明文件 checkNotes 里写')

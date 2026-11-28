@@ -20,10 +20,13 @@ from ..common import Raw, advisor_problem, enabled, load_scope, now
 WORKERS = 4
 AKS_API = '2025-05-01'
 
+from .. import aks_support
+
 ARG_QUERIES = {
     'vms': "resources | where type =~ 'microsoft.compute/virtualmachines' | project id,name,type,location,resourceGroup,subscriptionId,zones,tags,properties,identity,plan",
     'vmss': "resources | where type =~ 'microsoft.compute/virtualmachinescalesets' | project id,name,type,location,resourceGroup,subscriptionId,zones,tags,sku,properties,plan",
     'aks': "resources | where type =~ 'microsoft.containerservice/managedclusters' | project id,name,location,resourceGroup,subscriptionId,sku,tags,properties",
+    'aks_eol_events': aks_support.EOL_QUERY,
     'mysql': "resources | where type =~ 'microsoft.dbformysql/flexibleservers' | project id,name,type,location,resourceGroup,subscriptionId,sku,tags,zones,properties",
     'postgres': "resources | where type =~ 'microsoft.dbforpostgresql/flexibleservers' | project id,name,type,location,resourceGroup,subscriptionId,sku,tags,zones,properties",
     'redis': "resources | where type =~ 'microsoft.cache/redis' | project id,name,type,location,resourceGroup,subscriptionId,tags,zones,properties",

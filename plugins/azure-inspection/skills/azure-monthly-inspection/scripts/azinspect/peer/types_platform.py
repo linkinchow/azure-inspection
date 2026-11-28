@@ -4,6 +4,7 @@ from __future__ import annotations
 import ipaddress
 import re
 from collections import Counter
+from datetime import datetime, timezone
 
 from ..waf.checks import node_os_channel
 from .engine import TypeReport, most_common, std_root_cause
@@ -23,7 +24,7 @@ def _minor(version):
     return (int(m.group(1)), int(m.group(2))) if m else None
 
 
-def standard_version(common, versions, keys):
+def standard_version(common, versions, keys, ended=()):
     """(standard minor version, raised): the majority's minor version, or the lowest minor in standard support in all the
     clusters' regions when the majority's is past it (same source as 03's R9: AKS versions per subscription/region)."""
     official = None
@@ -33,7 +34,7 @@ def standard_version(common, versions, keys):
             continue
         vals = (vd.get('data') or {}).get('values') or []
         here = {v['version'] for v in vals if 'KubernetesOfficial' in ((v.get('capabilities') or {}).get('supportPlan') or [])
-                and not v.get('isPreview')}
+                and not v.get('isPreview') and v['version'] not in ended}   # past its end by AKS's notifications: not standard
         official = here if official is None else official & here
     if not official or common in official:
         return common, False
@@ -126,7 +127,11 @@ def aks_type(ctx):
     majority = common
     if common:
         keys = sorted({f"{r['subscriptionId']}/{r.get('location')}" for r in T.items})
-        common, raised = standard_version(common, ctx.load('reliability/aks/k8s-versions.json', {}), keys)
+        from ..waf import aks_support
+        on = str((ctx.load('reliability/manifest.json', {}) or {}).get('collectedAt') or '')[:19]
+        ended = aks_support.ended_minors((ctx.load('reliability/arg/aks_eol_events.json', {}) or {}).get('rows') or [],
+                                         datetime.fromisoformat(on).replace(tzinfo=timezone.utc) if on else None)
+        common, raised = standard_version(common, ctx.load('reliability/aks/k8s-versions.json', {}), keys, ended)
     else:
         raised = False
     max_pods = most_common([m for r in T.items if r['podSubnet'] for m in r['maxPods']])

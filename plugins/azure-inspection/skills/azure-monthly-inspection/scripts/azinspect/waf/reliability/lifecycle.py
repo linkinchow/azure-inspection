@@ -202,7 +202,7 @@ def cert_expiry(public_cert_data):
 
 
 # ---------------------------------------------------------------------------------------------- analysis
-def check(run, inv, member, calendar_path: Path = CALENDAR):
+def check(run, inv, member, calendar_path: Path = CALENDAR, configured=()):
     """Add the R9 findings; inv receives the inventory under inv['lifecycle']."""
     data, cal = load_calendar(calendar_path)
     reviewed = parse_date(data.get('reviewedAt'))
@@ -212,10 +212,10 @@ def check(run, inv, member, calendar_path: Path = CALENDAR):
         limits.append(f"版本支持日历最后核对于 {data.get('reviewedAt')}，已超过 {REVIEW_DAYS} 天，部分到期日期可能已调整，请更新后重新分析。")
     limits.append('Key Vault 中证书的到期日期只能通过数据面读取，本次未检查；Azure Functions 运行时版本只保存在应用设置中，本次未读取。')
     run.coverage['R9'].setdefault('rules', []).extend(sorted({f'version-{p}' for p, _v in cal}) +
-                                                      ['appgw-certificate', 'retirement-notice', 'retirement-unlinked'])
+                                                      ['appgw-certificate', 'retirement-notice', 'retirement-unlinked', 'retirement-config'])
     versions = _versions(run, cal, out, member)
     _app_gateway(run, out, member)
-    _retirements(run, out, member, limits, versions)
+    _retirements(run, out, member, limits, versions, configured)
 
 
 def _versions(run, cal, out, member):
@@ -411,7 +411,26 @@ def _same_version(label, title):
     return bool(words) and all(re.search(rf'(?<![\w.]){re.escape(w)}(?![\w.])', str(title or ''), re.I) for w in words)
 
 
-def _retirements(run, out, member, limits, versions=()):
+def _join_configured(configured, tid, ev, record, res):
+    """A notice about a feature the configuration already shows in use: named in those findings; the clusters they
+    cover leave the notice. True when nothing is left to report for the notice."""
+    title = str(ev.get('title') or '') + ' ' + str(ev.get('summary') or '')
+    hit = False
+    for pattern, items in configured or ():
+        if not re.search(pattern, title, re.I):
+            continue
+        for rid, item in items.items():
+            if res and rid not in res:
+                continue
+            hit = True
+            res.pop(rid, None)
+            if tid not in item['finding']:
+                item['finding'] = item['finding'].rstrip('。') + f"。微软已发布相关公告（跟踪 ID {tid}）。"
+            item.setdefault('evidence', {}).setdefault('notices', []).append(record)
+    return hit and not res
+
+
+def _retirements(run, out, member, limits, versions=(), configured=()):
     events = defaultdict(lambda: {'subs': set()})
     for e in run.rows('retirements'):
         ev = events[e.get('trackingId') or e.get('id')]
@@ -439,6 +458,9 @@ def _retirements(run, out, member, limits, versions=()):
         out['retirements'].append(record)
         sev = grade(date, run.now) if date else '低'
         if sev is None or str(ev.get('status') or 'Active').lower() not in ('active', ''):
+            continue
+        res = dict(res)
+        if _join_configured(configured, tid, ev, record, res):
             continue
         if not res:
             if PRICE.search(str(ev.get('title') or '')) and not RETIRES.search(str(ev.get('title') or '')):
