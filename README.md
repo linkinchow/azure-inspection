@@ -259,4 +259,4 @@ plugins/azure-inspection/skills/azure-monthly-inspection/
 
 ## 许可证
 
-MIT，见 [LICENSE](LICENSE)。`vendor/` 下的微软规则库各自保留原 MIT 许可证。
+`vendor/` 下的微软规则库各自保留原 MIT 许可证。
